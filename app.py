@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS grp(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name 
 CREATE TABLE IF NOT EXISTS members(gid INTEGER NOT NULL REFERENCES grp(id) ON DELETE CASCADE,
   uid INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, PRIMARY KEY(gid,uid));
 CREATE TABLE IF NOT EXISTS exams(id INTEGER PRIMARY KEY, title TEXT NOT NULL, duration INTEGER NOT NULL,
-  data TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0, public INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
+  data TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0, public INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, show_answers INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS exam_groups(eid INTEGER NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
   gid INTEGER NOT NULL REFERENCES grp(id) ON DELETE CASCADE, PRIMARY KEY(eid,gid));
 CREATE TABLE IF NOT EXISTS attempts(id INTEGER PRIMARY KEY, eid INTEGER NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
@@ -96,6 +96,8 @@ def init_db():
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA synchronous=NORMAL")
     c.executescript(SCHEMA)
+    if "show_answers" not in [r[1] for r in c.execute("PRAGMA table_info(exams)")]:
+        c.execute("ALTER TABLE exams ADD COLUMN show_answers INTEGER NOT NULL DEFAULT 1")
     if not c.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
         c.execute("DELETE FROM users WHERE username='admin'")
         c.execute("INSERT INTO users(username,pw,name,role,created) VALUES('admin',?,?,?,?)",
@@ -624,7 +626,8 @@ def attempt(aid):
     if a["submitted"] is None and g.user["id"] == a["uid"]:
         return render_template("take.html", a=a, ex=ex, ans=ans, remain=max(0, int(a["deadline"] - now)))
     det = json.loads(a["details"]) if a["details"] else None
-    return render_template("review.html", a=a, e=e, ex=ex, ans=ans, det=det, stu=stu)
+    hide = g.user["role"] != "admin" and not e["show_answers"]
+    return render_template("review.html", a=a, e=e, ex=ex, ans=ans, det=None if hide else det, stu=stu, hide=hide, done=det is not None)
 
 
 @app.route("/attempt/<int:aid>/save", methods=["POST"])
@@ -665,7 +668,7 @@ def a_exams():
         n = row("SELECT COUNT(*) c, SUM(submitted IS NULL) p FROM attempts WHERE eid=?", e["id"])
         out.append(dict(id=e["id"], title=e["title"], duration=e["duration"], nq=len(d["questions"]),
                         total=sum(q["points"] for q in d["questions"]), public=e["public"], closed=e["closed"],
-                        groups=gs, attempts=n["c"], running=n["p"] or 0))
+                        groups=gs, attempts=n["c"], running=n["p"] or 0, show=e["show_answers"]))
     return render_template("a_exams.html", exams=out)
 
 
@@ -811,6 +814,14 @@ def a_toggle(eid):
     e = row("SELECT * FROM exams WHERE id=?", eid) or abort(404)
     run("UPDATE exams SET closed=? WHERE id=?", 0 if e["closed"] else 1, eid)
     return go("/admin/exams", "Đã mở lại bài thi." if e["closed"] else "Đã kết thúc bài thi: không nhận thêm lượt vào thi mới, ai đang thi vẫn được làm tiếp.")
+
+
+@app.route("/admin/exam/<int:eid>/showkey", methods=["POST"])
+@need("admin")
+def a_showkey(eid):
+    e = row("SELECT * FROM exams WHERE id=?", eid) or abort(404)
+    run("UPDATE exams SET show_answers=? WHERE id=?", 0 if e["show_answers"] else 1, eid)
+    return go("/admin/exams", "Đã ẨN đáp án với học sinh." if e["show_answers"] else "Đã HIỆN đáp án cho học sinh (sau khi các em nộp bài).")
 
 
 @app.route("/admin/exam/<int:eid>/delete", methods=["POST"])
@@ -1146,10 +1157,11 @@ T["macros.html"] = r"""{% macro paper(ex, mode, ans, det) %}{% set ns = namespac
 <div class="qh"><b>Câu {{ q.order }}.</b> <span class="mut">({{ q.points|g }} điểm)</span>{% if det %}<span class="res">{{ det[i].pts|g }}/{{ q.points|g }}</span>{% endif %}</div>
 <div class="qc md">{{ q.content }}</div>
 {% if q.type == 'mcq' %}{% for o in q.options %}{% set L = letters[loop.index0] %}
-<label class="opt{% if mode in ('review','key') and q.answer == L %} correct{% elif mode == 'review' and given == L %} incorrect{% endif %}"><input type="radio" name="q{{ i }}" value="{{ L }}"{% if mode == 'take' %}{% if given == L %} checked{% endif %}{% else %} disabled{% if given == L and mode == 'review' %} checked{% endif %}{% endif %}> <b>{{ L }}.</b> <span class="md" data-inline="1">{{ o }}</span></label>
+<label class="opt{% if mode in ('review','key') and q.answer == L %} correct{% elif mode == 'review' and given == L %} incorrect{% endif %}"><input type="radio" name="q{{ i }}" value="{{ L }}"{% if mode == 'take' %}{% if given == L %} checked{% endif %}{% else %} disabled{% if given == L and mode in ('review','myans') %} checked{% endif %}{% endif %}> <b>{{ L }}.</b> <span class="md" data-inline="1">{{ o }}</span></label>
 {% endfor %}
 {% else %}{% if mode == 'take' %}<input type="text" class="fillin" name="q{{ i }}" value="{{ given }}" autocomplete="off" placeholder="{{ hints[q.answer_type] }}">
 {% elif mode == 'review' %}<div>Bài làm: <b>{{ given or '(bỏ trống)' }}</b></div><div>Đáp án: <b class="okc">{{ answer_text(q) }}</b></div>
+{% elif mode == 'myans' %}<div>Bài làm: <b>{{ given or '(bỏ trống)' }}</b></div>
 {% elif mode == 'key' %}<div>Đáp án: <b>{{ answer_text(q) }}</b></div>
 {% else %}<div class="mut">Đáp án: ……………………………………………</div>{% endif %}{% endif %}
 </div>{% endfor %}{% endmacro %}"""
@@ -1200,8 +1212,9 @@ T["review.html"] = r"""{% extends "base.html" %}{% from "macros.html" import pap
 <div class="noprint row"><button onclick="window.print()">In bài làm</button>
 {% if user.role=='admin' %}<a class="btn s" href="/admin/exam/{{ e.id }}/results">← Kết quả bài thi</a>{% else %}<a class="btn s" href="/exam/{{ e.id }}">← Bài thi</a>{% endif %}</div>
 <div class="card"><h1>{{ ex.title }}</h1><p>Thí sinh: <b>{{ stu.name }}</b> ({{ stu.username }}) · Bắt đầu: {{ a.started|dt }} · Nộp: {{ a.submitted|dt if a.submitted else 'chưa nộp' }}</p>
-{% if det %}<p style="font-size:18px">Điểm: <b>{{ a.score|g }} / {{ a.maxscore|g }}</b></p>{% else %}<p class="tag g">Đang làm bài (hiển thị bài làm đã lưu)</p>{% endif %}
-{{ paper(ex, 'review', ans, det) }}</div>{% endblock %}"""
+{% if done %}<p style="font-size:18px">Điểm: <b>{{ a.score|g }} / {{ a.maxscore|g }}</b></p>{% else %}<p class="tag g">Đang làm bài (hiển thị bài làm đã lưu)</p>{% endif %}
+{% if hide %}<p class="mut">Đáp án và kết quả từng câu hiện chưa được công khai.</p>{% endif %}
+{{ paper(ex, 'myans' if hide else 'review', ans, det) }}</div>{% endblock %}"""
 
 T["print_exam.html"] = r"""{% extends "base.html" %}{% from "macros.html" import paper %}{% block body %}
 <div class="noprint row"><button onclick="window.print()">In đề</button>
@@ -1218,10 +1231,11 @@ T["a_exams.html"] = r"""{% extends "base.html" %}{% block body %}<h1>Quản lý 
 {% for e in exams %}<tr><td><b>{{ e.title }}</b><br><span class="mut">#{{ e.id }}</span></td>
 <td>{{ e.duration }} phút<br>{{ e.nq }} câu · {{ e.total|g }} điểm<br>{{ e.attempts }} lượt làm{% if e.running %} ({{ e.running }} đang thi){% endif %}</td>
 <td>{% if e.public %}<span class="tag g">Công khai</span>{% endif %}{% for g_ in e.groups %}<span class="tag">{{ 'Lớp' if g_.kind=='class' else 'Kì thi' }}: {{ g_.name }}</span>{% endfor %}{% if not e.public and not e.groups %}<span class="mut">Chưa gán</span>{% endif %}</td>
-<td>{% if e.closed %}<span class="tag r">Đã kết thúc</span>{% else %}<span class="tag g">Đang mở</span>{% endif %}</td>
+<td>{% if e.closed %}<span class="tag r">Đã kết thúc</span>{% else %}<span class="tag g">Đang mở</span>{% endif %}<br>{% if e.show %}<span class="tag g">Đáp án: hiện</span>{% else %}<span class="tag r">Đáp án: ẩn</span>{% endif %}</td>
 <td><a class="btn sm s" href="/admin/exam/{{ e.id }}/assign">Gán</a> <a class="btn sm s" href="/admin/exam/{{ e.id }}/results">Kết quả</a>
 <a class="btn sm s" href="/admin/exam/{{ e.id }}/edit">{{ 'Sửa đáp án' if e.attempts else 'Sửa' }}</a> <a class="btn sm s" href="/admin/exam/{{ e.id }}/print">In đề</a> <a class="btn sm s" href="/admin/exam/{{ e.id }}/download">Tải .js</a>
 <form method="post" action="/admin/exam/{{ e.id }}/toggle" style="display:inline" onsubmit="return confirm('{{ 'Mở lại bài thi?' if e.closed else 'Kết thúc bài thi? Không ai vào thi mới được nữa (người đang thi vẫn làm tiếp).' }}')">{{ csrf_field() }}<button class="sm s">{{ 'Mở lại' if e.closed else 'Kết thúc thi' }}</button></form>
+<form method="post" action="/admin/exam/{{ e.id }}/showkey" style="display:inline">{{ csrf_field() }}<button class="sm s" title="Học sinh {{ 'đang xem được' if e.show else 'đang không xem được' }} đáp án sau khi nộp">{{ 'Ẩn đáp án' if e.show else 'Hiện đáp án' }}</button></form>
 <form method="post" action="/admin/exam/{{ e.id }}/delete" style="display:inline" onsubmit="return confirm('Xóa bài thi và toàn bộ bài làm?')">{{ csrf_field() }}<button class="sm d">Xóa</button></form></td></tr>
 {% else %}<tr><td colspan="5" class="mut">Chưa có bài thi nào.</td></tr>{% endfor %}</table></div>{% endblock %}"""
 
