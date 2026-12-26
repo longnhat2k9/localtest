@@ -5,7 +5,7 @@ WEB THI ONLINE CHẠY TRONG MẠNG LAN
 Flask + SQLite (một file duy nhất).  Chạy:  python3 app.py
 Tài khoản admin gốc: admin / admin
 """
-import os, re, json, time, sqlite3, secrets, csv, io, sys
+import os, re, json, time, sqlite3, secrets, csv, io, sys, hashlib, base64
 from datetime import timedelta
 from fractions import Fraction
 from functools import wraps
@@ -24,6 +24,7 @@ for _st in (sys.stdout, sys.stderr):  # tránh lỗi font tiếng Việt trên c
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("EXAM_DB", os.path.join(BASE, "exam.db"))
 PORT = int(os.environ.get("PORT", "8000"))
+ONLINE_TTL = 150           # giây: quá thời gian này không có tín hiệu thì coi là Offline
 REG_TTL = 30 * 60          # yêu cầu đăng ký tự hủy sau 30 phút
 GRACE = 30                 # giây du di khi nộp bài trễ do mạng
 HASH_METHOD = "pbkdf2:sha256:50000"
@@ -37,12 +38,12 @@ if not os.path.exists(_keyf):
 app.secret_key = open(_keyf, encoding="utf-8").read().strip()
 app.permanent_session_lifetime = timedelta(days=7)
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
-                  MAX_CONTENT_LENGTH=5 * 1024 * 1024)
+                  MAX_CONTENT_LENGTH=25 * 1024 * 1024)
 
 # ----------------------------------------------------------------- DATABASE
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL COLLATE NOCASE,
-  pw TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL, created INTEGER NOT NULL);
+  pw TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL, created INTEGER NOT NULL, last_seen INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS reqs(id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL COLLATE NOCASE,
   pw TEXT NOT NULL, name TEXT NOT NULL, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS grp(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL);
@@ -55,6 +56,7 @@ CREATE TABLE IF NOT EXISTS exam_groups(eid INTEGER NOT NULL REFERENCES exams(id)
 CREATE TABLE IF NOT EXISTS attempts(id INTEGER PRIMARY KEY, eid INTEGER NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
   uid INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, started INTEGER NOT NULL, deadline INTEGER NOT NULL,
   submitted INTEGER, answers TEXT NOT NULL DEFAULT '{}', score REAL, maxscore REAL, details TEXT);
+CREATE TABLE IF NOT EXISTS images(id INTEGER PRIMARY KEY, hash TEXT UNIQUE NOT NULL, mime TEXT NOT NULL, name TEXT, data BLOB NOT NULL, created INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS ix_att_eid ON attempts(eid);
 CREATE INDEX IF NOT EXISTS ix_att_uid ON attempts(uid);
 """
@@ -96,6 +98,8 @@ def init_db():
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA synchronous=NORMAL")
     c.executescript(SCHEMA)
+    if "last_seen" not in [r[1] for r in c.execute("PRAGMA table_info(users)")]:
+        c.execute("ALTER TABLE users ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0")
     if "show_answers" not in [r[1] for r in c.execute("PRAGMA table_info(exams)")]:
         c.execute("ALTER TABLE exams ADD COLUMN show_answers INTEGER NOT NULL DEFAULT 1")
     if not c.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
@@ -288,6 +292,8 @@ SAMPLE_HEADER = """/*
    LƯU Ý: trong JSON mọi dấu gạch chéo ngược phải viết gấp đôi: "$\\\\frac{1}{2}$" (hiển thị \\frac{1}{2}).
  - Phần trong { } phải là JSON hợp lệ: tên khóa và chuỗi dùng dấu nháy kép ", không có dấu phẩy thừa,
    xuống dòng trong chuỗi viết là \\n. Không dùng HTML.
+ - HÌNH ẢNH: AI không tạo được ảnh, nên KHÔNG tự bịa đường dẫn ảnh. Chỗ nào đề có hình, chỉ ghi chữ [HÌNH 1],
+   [HÌNH 2]... vào đúng vị trí; sau khi tải đề lên, admin sẽ dán ảnh thật vào chỗ đó trong trình soạn đề.
  - title      : tên bài thi
  - duration   : thời gian làm bài, tính bằng phút
  - sections   : danh sách phần [{ "id": 1, "name": "Trắc nghiệm" }, ...]. name KHÔNG ghi chữ "Phần 1".
@@ -335,6 +341,63 @@ SAMPLE_OBJ = {
          "answer_type": "text", "answer": ["Tom"]},
     ],
 }
+
+
+def sniff_img(b):
+    if b[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if b[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if b[:4] == b"GIF8":
+        return "image/gif"
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        return "image/webp"
+    h = b[:4000].lstrip().lower()
+    if (h.startswith(b"<?xml") or h.startswith(b"<svg")) and b"<svg" in h:
+        return "image/svg+xml"
+    return None
+
+
+def save_image(b, name=""):
+    mime = sniff_img(b)
+    if not mime:
+        return None
+    h = hashlib.sha256(b).hexdigest()
+    r = row("SELECT id FROM images WHERE hash=?", h)
+    if r:
+        return r["id"]
+    c = run("INSERT INTO images(hash,mime,name,data,created) VALUES(?,?,?,?,?)", h, mime, (name or "")[:100], b, int(time.time()))
+    return c.lastrowid
+
+
+DATA_RE = re.compile(r"data:image/(?:png|jpeg|gif|webp|svg\+xml);base64,([A-Za-z0-9+/=]+)")
+
+
+def store_data_uris(t):  # ảnh nhúng trong file .js -> lưu vào CSDL
+    def f(m):
+        try:
+            i = save_image(base64.b64decode(m.group(1)))
+        except Exception:
+            return m.group(0)
+        return "/img/%d" % i if i else m.group(0)
+    return DATA_RE.sub(f, t)
+
+
+def inline_images(t):  # /img/ID -> nhúng ảnh vào file .js để chia sẻ
+    def f(m):
+        r = row("SELECT mime,data FROM images WHERE id=?", int(m.group(1)))
+        return m.group(0) if not r else "data:%s;base64,%s" % (r["mime"], base64.b64encode(r["data"]).decode())
+    return re.sub(r"(?<![\w/])/img/(\d+)", f, t)
+
+
+def map_exam_text(d, fn):
+    for p in d["passages"]:
+        p["text"] = fn(p["text"])
+    for q in d["questions"]:
+        q["content"] = fn(q["content"])
+        if q["type"] == "mcq":
+            q["options"] = [fn(o) for o in q["options"]]
+    return d
 
 
 def exam_to_js(d):
@@ -424,6 +487,8 @@ def pre():
         g.user = row("SELECT * FROM users WHERE id=?", session["uid"])
         if not g.user:
             session.pop("uid", None)
+        elif time.time() - g.user["last_seen"] > 20:
+            run("UPDATE users SET last_seen=? WHERE id=?", int(time.time()), g.user["id"])
     maintenance()
     if request.method == "POST":
         tok = request.form.get("_csrf") or request.headers.get("X-CSRF")
@@ -494,8 +559,16 @@ def login():
     return render_template("login.html")
 
 
+@app.route("/ping", methods=["POST"])
+@need()
+def ping():
+    return "ok"
+
+
 @app.route("/logout")
 def logout():
+    if g.user:
+        run("UPDATE users SET last_seen=0 WHERE id=?", g.user["id"])
     session.clear()
     return redirect("/login")
 
@@ -696,6 +769,7 @@ def a_upload():
         for m in errs[:12]:
             flash(m, "error")
         return redirect("/admin/exams")
+    map_exam_text(obj, store_data_uris)
     run("INSERT INTO exams(title,duration,data,created) VALUES(?,?,?,?)", obj["title"], obj["duration"],
         json.dumps(obj, ensure_ascii=False), int(time.time()))
     return go("/admin/exams", "Đã thêm bài thi: %s (%d câu)." % (obj["title"], len(obj["questions"])))
@@ -778,7 +852,7 @@ def a_api_exam():
 @need("admin")
 def a_download(eid):
     e = row("SELECT * FROM exams WHERE id=?", eid) or abort(404)
-    return Response(exam_to_js(json.loads(e["data"])), mimetype="application/javascript",
+    return Response(exam_to_js(map_exam_text(json.loads(e["data"]), inline_images)), mimetype="application/javascript",
                     headers={"Content-Disposition": "attachment; filename=de_thi_%d.js" % eid})
 
 
@@ -822,6 +896,57 @@ def a_showkey(eid):
     e = row("SELECT * FROM exams WHERE id=?", eid) or abort(404)
     run("UPDATE exams SET show_answers=? WHERE id=?", 0 if e["show_answers"] else 1, eid)
     return go("/admin/exams", "Đã ẨN đáp án với học sinh." if e["show_answers"] else "Đã HIỆN đáp án cho học sinh (sau khi các em nộp bài).")
+
+
+@app.route("/img/<int:iid>")
+@need()
+def img(iid):
+    r = row("SELECT mime,hash,data FROM images WHERE id=?", iid) or abort(404)
+    et = '"%s"' % r["hash"]
+    if request.headers.get("If-None-Match") == et:
+        return Response(status=304)
+    return Response(r["data"], mimetype=r["mime"], headers={
+        "ETag": et, "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox"})
+
+
+@app.route("/admin/api/image", methods=["POST"])
+@need("admin")
+def a_api_image():
+    f = request.files.get("file")
+    b = f.read(4 * 1024 * 1024 + 1) if f else b""
+    if not b or len(b) > 4 * 1024 * 1024:
+        return jsonify(ok=False, error="Ảnh trống hoặc lớn hơn 4MB.")
+    i = save_image(b, f.filename)
+    if not i:
+        return jsonify(ok=False, error="Chỉ hỗ trợ ảnh PNG, JPG, GIF, WEBP, SVG.")
+    return jsonify(ok=True, id=i, url="/img/%d" % i)
+
+
+@app.route("/admin/images")
+@need("admin")
+def a_images():
+    return render_template("a_images.html", imgs=rows("SELECT id,name,mime,LENGTH(data) size FROM images ORDER BY id DESC"))
+
+
+@app.route("/admin/images/upload", methods=["POST"])
+@need("admin")
+def a_images_upload():
+    ok = bad = 0
+    for f in request.files.getlist("file"):
+        b = f.read(4 * 1024 * 1024 + 1)
+        if b and len(b) <= 4 * 1024 * 1024 and save_image(b, f.filename):
+            ok += 1
+        else:
+            bad += 1
+    return go("/admin/images", "Đã tải %d ảnh." % ok + (" %d file không hợp lệ (chỉ PNG/JPG/GIF/WEBP/SVG, ≤ 4MB)." % bad if bad else ""), "ok" if ok else "error")
+
+
+@app.route("/admin/images/<int:iid>/delete", methods=["POST"])
+@need("admin")
+def a_images_delete(iid):
+    run("DELETE FROM images WHERE id=?", iid)
+    return go("/admin/images", "Đã xóa ảnh.")
 
 
 @app.route("/admin/exam/<int:eid>/delete", methods=["POST"])
@@ -875,6 +1000,23 @@ def add_student(name, u, p):
     return None
 
 
+def student_status():
+    now = time.time()
+    out = {u["id"]: {"on": now - u["last_seen"] <= ONLINE_TTL, "ex": []}
+           for u in rows("SELECT id,last_seen FROM users WHERE role='student'")}
+    for a in rows("""SELECT a.uid,e.title FROM attempts a JOIN exams e ON e.id=a.eid
+                     WHERE a.submitted IS NULL AND a.deadline>=? ORDER BY a.started""", now):
+        if a["uid"] in out:
+            out[a["uid"]]["ex"].append(a["title"])
+    return out
+
+
+@app.route("/admin/api/status")
+@need("admin")
+def a_api_status():
+    return jsonify({str(k): v for k, v in student_status().items()})
+
+
 @app.route("/admin/students")
 @need("admin")
 def a_students():
@@ -884,7 +1026,7 @@ def a_students():
     reqs = [dict(r, left=max(1, int((r["created"] + REG_TTL - time.time()) // 60) + 1))
             for r in rows("SELECT * FROM reqs ORDER BY created")]
     return render_template("a_students.html", students=rows("SELECT * FROM users WHERE role='student' ORDER BY name COLLATE NOCASE"),
-                           gm=gm, reqs=reqs)
+                           gm=gm, reqs=reqs, stat=student_status())
 
 
 @app.route("/admin/students/add", methods=["POST"])
@@ -1099,18 +1241,18 @@ button.sm,.btn.sm{padding:3px 9px;font-size:13px}
 .login{max-width:380px;margin:50px auto}.login input{width:100%;margin:4px 0 10px}
 .sec{background:#eef3ff;padding:6px 10px;border-radius:8px;margin-top:18px}
 .passage{border-left:4px solid var(--pri);background:#f7f9ff;padding:10px 14px;margin:14px 0}
-.q{padding:10px 0;border-bottom:1px dashed var(--line);scroll-margin-top:130px}.qc{margin:4px 0 6px}.md p{margin:.3em 0}.md table{width:auto;border:1px solid var(--line)}.md th,.md td{border:1px solid var(--line)}.md img{max-width:100%}mjx-container[display="true"]{max-width:100%;overflow-x:auto;overflow-y:hidden}
+.q{padding:10px 0;border-bottom:1px dashed var(--line);scroll-margin-top:160px}.qc{margin:4px 0 6px}.md p{margin:.3em 0}.md table{width:auto;border:1px solid var(--line)}.md th,.md td{border:1px solid var(--line)}.md img{max-width:100%}mjx-container[display="true"]{max-width:100%;overflow-x:auto;overflow-y:hidden}
 .opt{display:flex;gap:8px;align-items:flex-start;padding:5px 8px;border-radius:7px;cursor:pointer}.opt:hover{background:#f1f4fb}
 .opt.correct{background:#e3f6ee}.opt.incorrect{background:#fde8e6}.fillin{width:320px}.okc{color:var(--ok)}
 .q.right .qh .res{color:var(--ok)}.q.wrong .qh .res{color:var(--bad)}.res{float:right;font-weight:700}
 .stick{position:sticky;top:46px;background:#fff;border:1px solid var(--line);border-radius:10px;padding:8px 12px;margin-bottom:12px;z-index:8}
 .timer{font:700 20px monospace;color:var(--pri);margin:0 10px}.timer.warn{color:var(--bad)}
-.qnav{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}.qnav a{width:30px;text-align:center;border:1px solid var(--line);border-radius:6px;text-decoration:none;color:var(--ink);font-size:13px}
+.qnav{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:6px}.qsec{display:flex;flex-wrap:wrap;gap:4px;align-items:center}.qsl{font-size:12px;color:var(--mut);margin-right:2px}.qnav a{width:30px;text-align:center;border:1px solid var(--line);border-radius:6px;text-decoration:none;color:var(--ink);font-size:13px}
 .qnav a.done{background:var(--pri);color:#fff;border-color:var(--pri)}
 @media print{.top,.noprint,.flash,.stick{display:none!important}body{background:#fff}.card{border:0;padding:0}.wrap{margin:0;max-width:none}.opt:hover{background:none}}
 </style></head><body>
 <nav class="top"><a class="brand" href="/">Thi online</a>
-{% if user %}{% if user.role=='admin' %}<a href="/admin/exams">Bài thi</a><a href="/admin/students">Học sinh{% if npend %} <span class="tag r">{{ npend }} chờ duyệt</span>{% endif %}</a><a href="/admin/groups/class">Lớp</a><a href="/admin/groups/contest">Kì thi</a><a href="/admin/admins">Quản trị viên</a>{% else %}<a href="/home">Bài thi của tôi</a>{% endif %}
+{% if user %}{% if user.role=='admin' %}<a href="/admin/exams">Bài thi</a><a href="/admin/students">Học sinh{% if npend %} <span class="tag r">{{ npend }} chờ duyệt</span>{% endif %}</a><a href="/admin/images">Ảnh</a><a href="/admin/groups/class">Lớp</a><a href="/admin/groups/contest">Kì thi</a><a href="/admin/admins">Quản trị viên</a>{% else %}<a href="/home">Bài thi của tôi</a>{% endif %}
 <span class="sp"></span><span class="mut">{{ user.name }}</span><a href="/password">Đổi mật khẩu</a><a href="/logout">Đăng xuất</a>{% endif %}</nav>
 <main class="wrap">{% for c,m in get_flashed_messages(with_categories=true) %}<div class="flash {{ c }}">{{ m }}</div>{% endfor %}
 {% block body %}{% endblock %}</main>
@@ -1132,7 +1274,8 @@ if(window.__mj&&MathJax.typesetPromise)MathJax.typesetPromise([root||document.bo
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>renderMdAll());else renderMdAll();
 })();
 {% endraw %}
-</script>{% block js %}{% endblock %}</body></html>"""
+</script>{% if user and user.role=='student' %}<script>setInterval(()=>fetch('/ping',{method:'POST',headers:{'X-CSRF':CSRF}}).catch(()=>{}),30000)</script>{% endif %}
+{% block js %}{% endblock %}</body></html>"""
 
 T["msg.html"] = r"""{% extends "base.html" %}{% block body %}<div class="card login"><p>{{ msg }}</p><a class="btn" href="/">{{ 'Về trang đăng nhập' if ok else 'Về trang chủ' }}</a></div>{% endblock %}"""
 
@@ -1176,7 +1319,7 @@ T["home.html"] = r"""{% extends "base.html" %}{% block body %}<h1>Bài thi của
 T["exam_detail.html"] = r"""{% extends "base.html" %}{% block body %}<h1>{{ e.title }}</h1><div class="card">
 <p>Thời gian làm bài: <b>{{ e.duration }} phút</b> · {{ ex.questions|length }} câu · Tổng điểm: <b>{{ total|g }}</b> {% if e.closed %}<span class="tag r">Đã kết thúc</span>{% endif %}</p>
 <div class="row">{% if running %}<a class="btn" href="/attempt/{{ running.id }}">Tiếp tục làm bài</a>
-{% elif not e.closed %}<form method="post" action="/exam/{{ e.id }}/start" onsubmit="return confirm('Bắt đầu làm bài? Đồng hồ sẽ chạy ngay.')">{{ csrf_field() }}<button>{{ 'Tham gia lại' if atts else 'Bắt đầu làm bài' }}</button></form>
+{% elif not e.closed %}<form method="post" action="/exam/{{ e.id }}/start">{{ csrf_field() }}<button>{{ 'Tham gia lại' if atts else 'Bắt đầu làm bài' }}</button></form>
 {% else %}<span class="mut">Bài thi đã kết thúc, không thể tham gia thêm.</span>{% endif %}
 {% if can_view %}<a class="btn s" href="/exam/{{ e.id }}/view">Xem đề bài</a>{% endif %}</div></div>
 <div class="card"><h3>Các lần làm bài</h3><table><tr><th>Lần</th><th>Bắt đầu</th><th>Nộp</th><th>Điểm</th><th></th></tr>
@@ -1186,7 +1329,9 @@ T["exam_detail.html"] = r"""{% extends "base.html" %}{% block body %}<h1>{{ e.ti
 
 T["take.html"] = r"""{% extends "base.html" %}{% from "macros.html" import paper %}{% block body %}
 <div class="stick"><b>{{ ex.title }}</b><span id="timer" class="timer">--:--</span><span id="saved" class="mut"></span>
-<div class="qnav">{% for q in ex.questions %}<a href="#q{{ loop.index0 }}">{{ loop.index }}</a>{% endfor %}</div></div>
+<div class="qnav">{% set ns = namespace(sec=none) %}{% for q in ex.questions %}
+{% if ex.sections and q.section != ns.sec %}{% if ns.sec is not none %}</div>{% endif %}{% set ns.sec = q.section %}<div class="qsec"><span class="qsl">Phần {{ q.section }}:</span>{% endif %}
+<a href="#q{{ loop.index0 }}" data-i="{{ loop.index0 }}">{{ q.order }}</a>{% endfor %}{% if ex.sections %}</div>{% endif %}</div></div>
 <form id="f" method="post" action="/attempt/{{ a.id }}/submit" class="card" autocomplete="off">{{ csrf_field() }}
 {{ paper(ex, 'take', ans, none) }}<p><button type="submit">Nộp bài</button></p></form>{% endblock %}
 {% block js %}<script>const REMAIN={{ remain }},AID={{ a.id }};</script>{% raw %}<script>
@@ -1197,14 +1342,13 @@ t.textContent=pad(Math.floor(r/60))+':'+pad(r%60);if(r<=300)t.classList.add('war
 if(r<=0&&!submitting){submitting=true;f.submit();}}
 setInterval(tick,500);tick();
 function collect(){const o={};new FormData(f).forEach((v,k)=>{if(/^q\d+$/.test(k)&&String(v).trim()!=='')o[k.slice(1)]=String(v)});return o}
-function mark(){const o=collect();document.querySelectorAll('.qnav a').forEach((a,i)=>a.classList.toggle('done',o[i]!==undefined))}
+function mark(){const o=collect();document.querySelectorAll('.qnav a').forEach(a=>a.classList.toggle('done',o[a.dataset.i]!==undefined))}
 async function save(){const s=document.getElementById('saved');try{const r=await fetch('/attempt/'+AID+'/save',{method:'POST',
 headers:{'Content-Type':'application/json','X-CSRF':CSRF},body:JSON.stringify({answers:collect()})});
 s.textContent=r.ok?'Đã lưu '+new Date().toLocaleTimeString():'Không lưu được!'}catch(e){s.textContent='Mất kết nối, sẽ thử lại...'}}
 f.addEventListener('input',()=>{mark();clearTimeout(tm);tm=setTimeout(save,700)});
 f.addEventListener('change',()=>{mark();clearTimeout(tm);tm=setTimeout(save,300)});
-f.addEventListener('submit',e=>{if(submitting)return;const un=document.querySelectorAll('.qnav a:not(.done)').length;
-if(!confirm(un?('Còn '+un+' câu chưa làm. Bạn chắc chắn nộp bài?'):'Nộp bài?'))e.preventDefault();else submitting=true});
+f.addEventListener('submit',()=>{submitting=true});
 setInterval(save,30000);mark();
 </script>{% endraw %}{% endblock %}"""
 
@@ -1264,15 +1408,23 @@ T["a_students.html"] = r"""{% extends "base.html" %}{% block body %}<h1>Học si
 <div class="card"><h3>Thêm học sinh</h3><form method="post" action="/admin/students/add">{{ csrf_field() }}
 <div class="row"><input name="name" placeholder="Họ tên"><input name="username" placeholder="Tên đăng nhập"><input name="password" placeholder="Mật khẩu"></div>
 <p class="mut" style="margin:8px 0 4px">Hoặc thêm hàng loạt — mỗi dòng: <code>Họ tên, tên đăng nhập, mật khẩu</code></p><textarea name="bulk" placeholder="Nguyễn Văn A, hs01, 123456"></textarea><p><button>Thêm</button></p></form></div>
-<div class="card"><div class="row"><h3 style="margin:0">Danh sách ({{ students|length }})</h3><input id="flt" placeholder="Tìm..." oninput="flt()"></div>
+<div class="card"><div class="row"><h3 style="margin:0">Danh sách ({{ students|length }}) · <span id="onc">{{ stat.values()|selectattr('on')|list|length }}</span> online</h3><input id="flt" placeholder="Tìm..." oninput="flt()"></div>
 <form id="bulkdel" method="post" action="/admin/students/delete" onsubmit="return confirm('Xóa các học sinh đã chọn (kể cả bài làm)?')">{{ csrf_field() }}</form>
-<table id="tb"><tr><th></th><th>Họ tên</th><th>Tên đăng nhập</th><th>Lớp / kì thi</th><th>Đổi mật khẩu</th><th></th></tr>
+<table id="tb"><tr><th></th><th>Họ tên</th><th>Tên đăng nhập</th><th>Trạng thái</th><th>Bài thi đang làm</th><th>Lớp / kì thi</th><th>Đổi mật khẩu</th><th></th></tr>
 {% for s in students %}<tr data-s="{{ (s.name ~ ' ' ~ s.username)|lower }}"><td><input type="checkbox" form="bulkdel" name="uid" value="{{ s.id }}"></td><td>{{ s.name }}</td><td>{{ s.username }}</td>
+{% set st = stat[s.id] %}<td class="st" data-uid="{{ s.id }}"><span class="tag {{ 'g' if st.on }}">{{ 'Online' if st.on else 'Offline' }}</span></td>
+<td id="ex{{ s.id }}">{{ st.ex|join(', ') if st.ex else '-' }}</td>
 <td>{% for n in gm.get(s.id, []) %}<span class="tag">{{ n }}</span>{% endfor %}</td>
 <td><form method="post" action="/admin/student/{{ s.id }}/password" class="row" style="margin:0">{{ csrf_field() }}<input name="password" placeholder="Mật khẩu mới" style="width:130px"><button class="sm s">Đổi</button></form></td>
 <td><a class="btn sm s" href="/admin/student/{{ s.id }}">Bài làm</a></td></tr>{% endfor %}</table>
 <p><button form="bulkdel" class="d">Xóa các học sinh đã chọn</button></p></div>{% endblock %}
-{% block js %}{% raw %}<script>function flt(){const v=document.getElementById('flt').value.toLowerCase();document.querySelectorAll('#tb tr[data-s]').forEach(r=>r.style.display=r.dataset.s.includes(v)?'':'none')}</script>{% endraw %}{% endblock %}"""
+{% block js %}{% raw %}<script>function flt(){const v=document.getElementById('flt').value.toLowerCase();document.querySelectorAll('#tb tr[data-s]').forEach(r=>r.style.display=r.dataset.s.includes(v)?'':'none')}
+async function poll(){try{const r=await fetch('/admin/api/status');const d=await r.json();let n=0;
+document.querySelectorAll('td.st').forEach(td=>{const x=d[td.dataset.uid];if(!x)return;if(x.on)n++;td.textContent='';
+const t=document.createElement('span');t.className='tag'+(x.on?' g':'');t.textContent=x.on?'Online':'Offline';td.appendChild(t);
+const e=document.getElementById('ex'+td.dataset.uid);if(e)e.textContent=x.ex.length?x.ex.join(', '):'-'});
+const o=document.getElementById('onc');if(o)o.textContent=n}catch(e){}}
+setInterval(poll,10000);</script>{% endraw %}{% endblock %}"""
 
 T["a_student.html"] = r"""{% extends "base.html" %}{% block body %}<h1>Bài làm của {{ s.name }} <span class="mut">({{ s.username }})</span></h1>
 <div class="card"><a class="btn s" href="/admin/students">← Quay lại</a><table><tr><th>Bài thi</th><th>Bắt đầu</th><th>Nộp</th><th>Điểm</th><th></th></tr>
@@ -1313,6 +1465,17 @@ T["a_admins.html"] = r"""{% extends "base.html" %}{% block body %}<h1>Quản tr�
 <form method="post" action="/admin/admins/{{ a.id }}/delete" onsubmit="return confirm('Xóa admin này?')">{{ csrf_field() }}<button class="sm d">Xóa</button></form>{% endif %}</td></tr>{% endfor %}</table>
 <p class="mut">Hệ thống luôn giữ tối thiểu 1 admin. Nhớ đổi mật khẩu mặc định của tài khoản admin gốc (admin/admin).</p></div>{% endblock %}"""
 
+T["a_images.html"] = r"""{% extends "base.html" %}{% block body %}<h1>Thư viện ảnh</h1>
+<form method="post" action="/admin/images/upload" enctype="multipart/form-data" class="card row">{{ csrf_field() }}<input type="file" name="file" accept="image/*" multiple required><button>Tải ảnh lên</button>
+<span class="mut">PNG, JPG, GIF, WEBP, SVG; tối đa 4MB/ảnh.</span></form>
+<p class="mut">Dùng ảnh: bấm vào ô Markdown dưới ảnh để chép rồi dán vào nội dung câu hỏi. Muốn chỉnh cỡ ảnh, viết <code>&lt;img src="/img/ID" width="300"&gt;</code>. Trong trình soạn đề còn có thể dán thẳng ảnh bằng Ctrl+V.</p>
+<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px">
+{% for im in imgs %}<div class="card" style="margin:0"><a href="/img/{{ im.id }}" target="_blank"><img src="/img/{{ im.id }}" alt="" style="width:100%;height:120px;object-fit:contain;background:#f4f6fa"></a>
+<div class="mut" style="font-size:12px">#{{ im.id }} {{ im.name }} · {{ (im.size / 1024)|round|int }} KB</div>
+<input readonly value="![](/img/{{ im.id }})" style="width:100%;margin:4px 0" onclick="this.select();document.execCommand('copy')">
+<form method="post" action="/admin/images/{{ im.id }}/delete" onsubmit="return confirm('Xóa ảnh? Câu hỏi đang dùng ảnh này sẽ mất hình.')">{{ csrf_field() }}<button class="sm d">Xóa</button></form></div>
+{% else %}<p class="mut">Chưa có ảnh nào.</p>{% endfor %}</div>{% endblock %}"""
+
 T["a_answers.html"] = r"""{% extends "base.html" %}{% block body %}<h1>Sửa đáp án: {{ e.title }}</h1>
 <div class="card"><p>Bài thi đã có <b>{{ n }}</b> lượt làm{% if running %} ({{ running }} đang thi){% endif %}, nên <b>không sửa được nội dung đề</b>, chỉ sửa được <b>đáp án</b>. Sau khi lưu, điểm của tất cả bài đã nộp được chấm lại tự động; bài đang thi sẽ được chấm theo đáp án mới khi nộp.</p>
 <div class="row"><button onclick="save()">Lưu đáp án &amp; chấm lại</button><a class="btn s" href="/admin/exams">Hủy</a></div></div>
@@ -1342,6 +1505,15 @@ S.sections=S.sections||[];S.passages=S.passages||[];S.questions=S.questions||[];
 S.questions.forEach(q=>{if(Array.isArray(q.answer))q.answer=q.answer.join('\n');q.options=q.options||[];q.passage=q.passage||'';if(q.type==='fill'&&!q.answer_type)q.answer_type='number'});
 const esc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 const nextOrder=sec=>{let m=0;S.questions.forEach(q=>{if(q.section==sec)m=Math.max(m,Number(q.order)||0)});return m+1};
+async function upImg(file){const fd=new FormData();fd.append('file',file);const r=await fetch('/admin/api/image',{method:'POST',headers:{'X-CSRF':CSRF},body:fd});const j=await r.json();if(!j.ok){alert(j.error);return null}return j.url}
+function insertAt(kind,i,text){const o=kind==='q'?S.questions[i]:S.passages[i],f=kind==='q'?'content':'text',ta=document.getElementById(kind+'t'+i);const pos=ta?ta.selectionStart:(o[f]||'').length;o[f]=(o[f]||'').slice(0,pos)+text+(o[f]||'').slice(pos);render()}
+const imgFrom=e=>{const it=[...((e.clipboardData||{}).items||[])].find(x=>x.type.startsWith('image/'));return it?it.getAsFile():null};
+async function pasteImg(e,kind,i){const f=imgFrom(e);if(!f)return;e.preventDefault();const u=await upImg(f);if(u)insertAt(kind,i,'\n![]('+u+')\n')}
+async function pickImg(inp,kind,i){const f=inp.files[0];if(!f)return;const u=await upImg(f);if(u)insertAt(kind,i,'\n![]('+u+')\n')}
+async function pasteOpt(e,i,j){const f=imgFrom(e);if(!f)return;e.preventDefault();const u=await upImg(f);if(u){S.questions[i].options[j]=(S.questions[i].options[j]||'')+' ![]('+u+')';render()}}
+function preview(i){const el=document.getElementById('pv'+i),q=S.questions[i];el.innerHTML='<div class="md"></div>';
+let t=q.content||'';if(q.type==='mcq')t+='\n\n'+q.options.map((o,j)=>'- **'+LET[j]+'.** '+o).join('\n');el.firstChild.textContent=t;renderMdAll(el)}
+const imgBtn=(kind,i)=>`<div class="row"><label class="btn s sm">🖼 Chèn ảnh<input type="file" accept="image/*" hidden onchange="pickImg(this,'${kind}',${i})"></label><span class="mut">hoặc dán ảnh (Ctrl+V) vào ô nhập</span>${kind==='q'?` <button type="button" class="s sm" onclick="preview(${i})">Xem trước</button>`:''}</div>`;
 function addQ(){const sec=S.sections.length?S.sections[S.sections.length-1].id:1;S.questions.push({section:sec,order:nextOrder(sec),type:'mcq',points:1,passage:'',content:'',options:['','','',''],answer:'A',answer_type:'number'});render()}
 function delQ(i){if(confirm('Xóa câu này?')){S.questions.splice(i,1);render()}}
 function mv(i,d){const j=i+d;if(j<0||j>=S.questions.length)return;[S.questions[i],S.questions[j]]=[S.questions[j],S.questions[i]];render()}
@@ -1361,8 +1533,8 @@ h+=` Loại <select onchange="chType(${i},this.value)"><option value="mcq" ${q.t
 h+=` Điểm <input type="number" step="any" min="0" style="width:80px" value="${esc(q.points)}" oninput="S.questions[${i}].points=this.value">`;
 if(S.passages.length)h+=` Đoạn văn <select onchange="S.questions[${i}].passage=this.value"><option value="">(không)</option>`+S.passages.map(p=>`<option value="${esc(p.id)}" ${p.id==q.passage?'selected':''}>${esc(p.id)}: ${esc(String(p.text||'').slice(0,25))}</option>`).join('')+`</select>`;
 h+=` <span style="flex:1"></span><button type="button" class="s sm" onclick="mv(${i},-1)">↑</button><button type="button" class="s sm" onclick="mv(${i},1)">↓</button><button type="button" class="d sm" onclick="delQ(${i})">Xóa câu</button></div>`;
-h+=`<textarea placeholder="Nội dung câu hỏi" oninput="S.questions[${i}].content=this.value">${esc(q.content)}</textarea>`;
-if(q.type==='mcq'){q.options.forEach((o,j)=>{h+=`<div class="row"><input type="radio" name="a${i}" ${q.answer===LET[j]?'checked':''} onchange="S.questions[${i}].answer='${LET[j]}'" title="Đáp án đúng"> <b>${LET[j]}.</b> <input type="text" style="flex:1" value="${esc(o)}" oninput="S.questions[${i}].options[${j}]=this.value"> <button type="button" class="s sm" onclick="delOpt(${i},${j})">✕</button></div>`});
+h+=`<textarea id="qt${i}" placeholder="Nội dung câu hỏi (Markdown, công thức $...$)" onpaste="pasteImg(event,'q',${i})" oninput="S.questions[${i}].content=this.value">${esc(q.content)}</textarea>`+imgBtn('q',i)+`<div id="pv${i}"></div>`;
+if(q.type==='mcq'){q.options.forEach((o,j)=>{h+=`<div class="row"><input type="radio" name="a${i}" ${q.answer===LET[j]?'checked':''} onchange="S.questions[${i}].answer='${LET[j]}'" title="Đáp án đúng"> <b>${LET[j]}.</b> <input type="text" style="flex:1" value="${esc(o)}" onpaste="pasteOpt(event,${i},${j})" oninput="S.questions[${i}].options[${j}]=this.value"> <button type="button" class="s sm" onclick="delOpt(${i},${j})">✕</button></div>`});
 h+=`<button type="button" class="s sm" onclick="addOpt(${i})">+ Phương án</button> <span class="mut">Chọn nút tròn cạnh đáp án đúng.</span>`}
 else{h+=`<div class="row">Kiểu đáp án <select onchange="S.questions[${i}].answer_type=this.value;render()">`+[['number','Số (nguyên / thập phân)'],['fraction','Phân số a/b'],['text','Chữ']].map(x=>`<option value="${x[0]}" ${q.answer_type==x[0]?'selected':''}>${x[1]}</option>`).join('')+`</select></div>`;
 h+=q.answer_type==='text'?`<textarea placeholder="Các đáp án được chấp nhận, mỗi dòng một đáp án" oninput="S.questions[${i}].answer=this.value">${esc(q.answer)}</textarea>`:`<input type="text" placeholder="Đáp án đúng" value="${esc(q.answer)}" oninput="S.questions[${i}].answer=this.value">`}
@@ -1372,7 +1544,7 @@ h+=`<div class="card"><h3>Phần</h3><label><input type="checkbox" ${S.sections.
 S.sections.forEach((s,i)=>{h+=`<div class="row"><b>Phần ${s.id}:</b> <input style="flex:1" placeholder="Tên phần" value="${esc(s.name)}" oninput="S.sections[${i}].name=this.value"><button type="button" class="d sm" onclick="delSec(${i})">Xóa</button></div>`});
 if(S.sections.length)h+=`<button type="button" class="s sm" onclick="addSec()">+ Thêm phần</button>`;h+=`</div>`;
 h+=`<div class="card"><h3>Đoạn văn dùng chung (không bắt buộc)</h3>`;
-S.passages.forEach((p,i)=>{h+=`<div class="row" style="align-items:flex-start"><b>${esc(p.id)}</b><textarea style="flex:1" oninput="S.passages[${i}].text=this.value">${esc(p.text)}</textarea><button type="button" class="d sm" onclick="delPas(${i})">Xóa</button></div>`});
+S.passages.forEach((p,i)=>{h+=`<div class="row" style="align-items:flex-start"><b>${esc(p.id)}</b><div style="flex:1"><textarea id="pt${i}" onpaste="pasteImg(event,'p',${i})" oninput="S.passages[${i}].text=this.value">${esc(p.text)}</textarea>${imgBtn('p',i)}</div><button type="button" class="d sm" onclick="delPas(${i})">Xóa</button></div>`});
 h+=`<button type="button" class="s sm" onclick="addPas()">+ Thêm đoạn văn</button></div><h3>Câu hỏi (${S.questions.length})</h3>`;
 S.questions.forEach((q,i)=>h+=qHtml(q,i));h+=`<button type="button" class="s" onclick="addQ()">+ Thêm câu hỏi</button>`;
 document.getElementById('ed').innerHTML=h}
